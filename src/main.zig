@@ -37,9 +37,19 @@ pub fn main(init: std.process.Init) !void {
         const text = std.fmt.bufPrint(&message, "zmosh: {s}\n", .{@errorName(err)}) catch "zmosh: failed\n";
         _ = p.write(2, text) catch 0;
         _ = p.fcntl(2, p.F.SETFL, flags) catch 0;
-        p.exit(1);
+        p.exit(exitCode(err));
     };
     if (std.c.getpid() != entry_pid) p.exit(0);
+}
+
+/// Most errors exit with 1. Remote attach failures get their own codes so that
+/// a wrapper script can fall back to plain ssh when the host has no zmosh.
+fn exitCode(err: anyerror) u8 {
+    return switch (err) {
+        error.RemoteCommandNotFound => 127, // the remote host has no zmosh
+        error.SshFailed => 255, // same code ssh uses when it fails
+        else => 1,
+    };
 }
 
 fn run(init: std.process.Init, entry_pid: p.pid_t) !void {

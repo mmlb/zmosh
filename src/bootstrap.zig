@@ -91,12 +91,14 @@ fn fdLimit() i32 {
     return if (limit > 0 and limit < std.math.maxInt(i32)) @intCast(limit) else 65536;
 }
 fn reap(io: std.Io, pid: p.pid_t, deadline: i64) !void {
+    if (try reapStatus(io, pid, deadline) != 0) return error.BootstrapProcessFailed;
+}
+
+/// Like `reap`, but returns the raw wait status so the caller can see the exit code.
+fn reapStatus(io: std.Io, pid: p.pid_t, deadline: i64) !u32 {
     while (true) {
         const result = p.waitpid(pid, std.c.W.NOHANG);
-        if (result.pid != 0) {
-            if (result.status != 0) return error.BootstrapProcessFailed;
-            return;
-        }
+        if (result.pid != 0) return result.status;
         if (now(io) >= deadline) {
             p.kill(pid, .KILL) catch {};
             _ = p.waitpid(pid, 0);
@@ -104,6 +106,19 @@ fn reap(io: std.Io, pid: p.pid_t, deadline: i64) !void {
         }
         std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
     }
+}
+
+/// Turns a failed `ssh host zmosh serve` into an error that says why it failed.
+/// `ssh` exits with the remote command's status, or with 255 when ssh itself fails.
+/// The remote `sh` exits with 127 when it cannot find `zmosh`.
+/// A missing local `ssh` also gives 127, because `spawn` exits with 127 when exec fails.
+fn remoteBootstrapError(status: u32) error{ RemoteCommandNotFound, SshFailed, BootstrapProcessFailed } {
+    if (!std.c.W.IFEXITED(status)) return error.BootstrapProcessFailed;
+    return switch (std.c.W.EXITSTATUS(status)) {
+        127 => error.RemoteCommandNotFound,
+        255 => error.SshFailed,
+        else => error.BootstrapProcessFailed,
+    };
 }
 
 fn isNumericHost(host: []const u8) bool {
@@ -284,12 +299,13 @@ pub fn connectRemote(alloc: std.mem.Allocator, io: std.Io, host: []const u8, ses
     const deadline = now(io) + 15_000;
     var buf: [512]u8 = undefined;
     const record = try readRecord(io, pipe[0], &buf, deadline);
-    // reap always consumes ownership, including a timeout/nonzero exit.
-    reap(io, pid, deadline) catch |err| {
+    // reapStatus always consumes ownership, including a timeout/nonzero exit.
+    const status = reapStatus(io, pid, deadline) catch |err| {
         reaped = true;
         return err;
     };
     reaped = true;
+    if (status != 0) return remoteBootstrapError(status);
     var lines = std.mem.splitScalar(u8, record, '\n');
     const connect = try parseConnectLine(lines.next() orelse return error.InvalidConnectLine);
     var server_ip: ?[]const u8 = null;
@@ -459,6 +475,24 @@ test "bootstrap child is reaped after successful and failed exec" {
     const failed_pid = try spawn(&failure, pipe[1], false, 64);
     try std.testing.expectError(error.BootstrapProcessFailed, reap(std.testing.io, failed_pid, now(std.testing.io) + 2000));
     try std.testing.expectEqual(@as(c_int, -1), std.c.waitpid(failed_pid, &status, std.c.W.NOHANG));
+}
+
+test "remote bootstrap exit codes map to specific errors" {
+    const pipe = try p.pipe2(.{ .CLOEXEC = true });
+    defer p.close(pipe[0]);
+    defer p.close(pipe[1]);
+    const cases = [_]struct { script: [*:0]const u8, expected: anyerror }{
+        .{ .script = "exit 127", .expected = error.RemoteCommandNotFound },
+        .{ .script = "exit 255", .expected = error.SshFailed },
+        .{ .script = "exit 1", .expected = error.BootstrapProcessFailed },
+        .{ .script = "kill -KILL $$", .expected = error.BootstrapProcessFailed },
+    };
+    for (cases) |case| {
+        const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", case.script };
+        const pid = try spawn(&argv, pipe[1], false, 64);
+        const status = try reapStatus(std.testing.io, pid, now(std.testing.io) + 2000);
+        try std.testing.expectEqual(case.expected, @as(anyerror, remoteBootstrapError(status)));
+    }
 }
 
 test "detached bootstrap supervisor is finite and reaped" {
