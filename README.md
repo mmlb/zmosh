@@ -115,7 +115,7 @@ zmosh_destroy(session);
 ## usage
 
 ```
-Usage: zmosh attach <host> <session>
+Usage: zmosh attach <host> <session> [dir]
        zmosh serve <session>
 ```
 

@@ -110,8 +110,9 @@ fn run(init: std.process.Init, entry_pid: p.pid_t) !void {
     if (is_attach) {
         const host = args.next() orelse return error.HostRequired;
         const session = args.next() orelse return error.SessionRequired;
+        const dir = args.next() orelse "";
         if (args.next() != null) return error.UnexpectedArgument;
-        var remote = try bootstrap.connectRemote(alloc, io, host, session);
+        var remote = try bootstrap.connectRemote(alloc, io, host, session, dir);
         defer remote.deinit(alloc);
         return @import("remote.zig").run(alloc, io, remote);
     }
@@ -137,7 +138,7 @@ fn run(init: std.process.Init, entry_pid: p.pid_t) !void {
 }
 
 fn help() !void {
-    _ = try p.write(1, "Usage: zmosh attach <host> <session>\n       zmosh serve <session>\n       zmosh version\n");
+    _ = try p.write(1, "Usage: zmosh attach <host> <session> [dir]\n       zmosh serve <session>\n       zmosh version\n");
 }
 
 fn printVersion() !void {

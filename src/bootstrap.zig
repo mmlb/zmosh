@@ -209,25 +209,31 @@ pub fn resolveTargetHost(alloc: std.mem.Allocator, io: std.Io, host: []const u8)
     return try alloc.dupe(u8, clean_host);
 }
 
-pub fn buildRemoteCommand(alloc: std.mem.Allocator, term: []const u8, color: []const u8, session: []const u8) ![:0]u8 {
+/// `dir` is where a new session starts. Empty means the remote home directory.
+/// It has no effect when the session already exists.
+pub fn buildRemoteCommand(alloc: std.mem.Allocator, term: []const u8, color: []const u8, session: []const u8, dir: []const u8) ![:0]u8 {
     const quoted_term = try quote(alloc, term);
     defer alloc.free(quoted_term);
     const quoted_color = try quote(alloc, color);
     defer alloc.free(quoted_color);
     const quoted_name = try quote(alloc, session);
     defer alloc.free(quoted_name);
+    const quoted_dir = try quote(alloc, dir);
+    defer alloc.free(quoted_dir);
     // Wrap in `sh -c` so POSIX syntax and word splitting work regardless of the remote
     // login shell (e.g. fish, zsh, csh). Append common user/Homebrew binary paths because
     // non-interactive SSH sessions do not source login profiles.
+    // `zmosh serve` starts a new session in its own working directory, so cd there first.
+    // If the directory is missing, stay in the home directory.
     return std.fmt.allocPrintSentinel(
         alloc,
-        "sh -c 'TERM=$1 COLORTERM=$2 PATH=\"${{PATH:+$PATH:}}/usr/local/bin:/opt/homebrew/bin:$HOME/bin:$HOME/.local/bin\" zmosh serve \"$3\" && {{ set -f; set -- $SSH_CONNECTION; printf \"ZMOSH_ADDRESS %s\\n\" \"$3\"; }}' _ {s} {s} {s}",
-        .{ quoted_term, quoted_color, quoted_name },
+        "sh -c '[ -z \"$4\" ] || cd \"$4\" 2>/dev/null; TERM=$1 COLORTERM=$2 PATH=\"${{PATH:+$PATH:}}/usr/local/bin:/opt/homebrew/bin:$HOME/bin:$HOME/.local/bin\" zmosh serve \"$3\" && {{ set -f; set -- $SSH_CONNECTION; printf \"ZMOSH_ADDRESS %s\\n\" \"$3\"; }}' _ {s} {s} {s} {s}",
+        .{ quoted_term, quoted_color, quoted_name, quoted_dir },
         0,
     );
 }
 
-pub fn connectRemote(alloc: std.mem.Allocator, io: std.Io, host: []const u8, session: []const u8) !RemoteSession {
+pub fn connectRemote(alloc: std.mem.Allocator, io: std.Io, host: []const u8, session: []const u8, dir: []const u8) !RemoteSession {
     if (host.len == 0 or host[0] == '-' or std.mem.indexOfAny(u8, host, "\x00\r\n") != null) return error.InvalidHost;
     // Remote command attempts to report the server address for fallback, but client-side
     // resolution takes precedence for NAT and jump hosts.
@@ -236,6 +242,7 @@ pub fn connectRemote(alloc: std.mem.Allocator, io: std.Io, host: []const u8, ses
         p.getenv("TERM") orelse "xterm-256color",
         p.getenv("COLORTERM") orelse "",
         session,
+        dir,
     );
     defer alloc.free(command);
     const host_z = try alloc.dupeSentinel(u8, host, 0);
@@ -406,7 +413,7 @@ test "numeric hosts bypass alias lookup" {
 }
 
 test "bootstrap rejects SSH option-like host before launching" {
-    try std.testing.expectError(error.InvalidHost, connectRemote(std.testing.allocator, std.testing.io, "-oProxyCommand=bad", "session"));
+    try std.testing.expectError(error.InvalidHost, connectRemote(std.testing.allocator, std.testing.io, "-oProxyCommand=bad", "session", ""));
 }
 
 test "bootstrap deadline bounds a silent pipe" {
@@ -540,7 +547,7 @@ test "shell executes quoted hostile values literally" {
 
 test "buildRemoteCommand wraps POSIX bootstrap in sh -c and preserves args" {
     const alloc = std.testing.allocator;
-    const cmd = try buildRemoteCommand(alloc, "ghostty", "truecolor", "my'session $(id)");
+    const cmd = try buildRemoteCommand(alloc, "ghostty", "truecolor", "my'session $(id)", "");
     defer alloc.free(cmd);
 
     try std.testing.expect(std.mem.startsWith(u8, cmd, "sh -c '"));
@@ -578,4 +585,53 @@ test "buildRemoteCommand wraps POSIX bootstrap in sh -c and preserves args" {
         "ARGS:serve|my'session $(id)|TERM=ghostty|COLORTERM=truecolor\nZMOSH_ADDRESS 198.51.100.2\n",
         output,
     );
+}
+
+test "buildRemoteCommand starts serve in the requested directory" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "zmosh",
+        .data = "#!/bin/sh\nprintf 'PWD:%s\\n' \"$(pwd)\"\n",
+        .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o755) },
+    });
+    try tmp.dir.createDir(std.testing.io, "a dir'x", .default_dir);
+    const tmp_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const quoted_tmp = try quote(alloc, tmp_path);
+    defer alloc.free(quoted_tmp);
+    const wanted = try std.fmt.allocPrint(alloc, "{s}/a dir'x", .{tmp_path});
+    defer alloc.free(wanted);
+    const missing = try std.fmt.allocPrint(alloc, "{s}/missing", .{tmp_path});
+    defer alloc.free(missing);
+
+    const cases = [_]struct { dir: []const u8, expected_pwd: ?[]const u8 }{
+        .{ .dir = wanted, .expected_pwd = wanted },
+        // A missing directory must not stop the session from starting.
+        .{ .dir = missing, .expected_pwd = null },
+    };
+    for (cases) |case| {
+        const cmd = try buildRemoteCommand(alloc, "ghostty", "", "s", case.dir);
+        defer alloc.free(cmd);
+        const wrapper = try std.fmt.allocPrintSentinel(alloc, "PATH={s}:\"$PATH\" {s}", .{ quoted_tmp, cmd }, 0);
+        defer alloc.free(wrapper);
+
+        const pipe = try p.pipe2(.{ .CLOEXEC = true });
+        defer p.close(pipe[0]);
+        const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", wrapper };
+        const pid = try spawn(&argv, pipe[1], false, 64);
+        p.close(pipe[1]);
+        const deadline = now(std.testing.io) + 2000;
+        try reap(std.testing.io, pid, deadline);
+        var buf: [512]u8 = undefined;
+        const output = try readRecord(std.testing.io, pipe[0], &buf, deadline);
+        try std.testing.expect(std.mem.startsWith(u8, output, "PWD:"));
+        const pwd_line = std.mem.sliceTo(output["PWD:".len..], '\n');
+        if (case.expected_pwd) |pwd| {
+            try std.testing.expectEqualStrings(pwd, pwd_line);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, pwd_line, "missing") == null);
+        }
+    }
 }
