@@ -1,54 +1,35 @@
 {
-  description = "zmx - session persistence for terminal processes";
+  description = "zmosh - mosh-like roaming client and server for zmx";
 
-  inputs = {
-    zig2nix.url = "github:Cloudef/zig2nix";
-  };
+  inputs.nixpkgs.url = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.zst";
 
   outputs =
-    { zig2nix, ... }:
+    { self, nixpkgs }:
     let
-      flake-utils = zig2nix.inputs.flake-utils;
+      systems = [
+        "aarch64-darwin"
+        "aarch64-linux"
+        "x86_64-darwin"
+        "x86_64-linux"
+      ];
+      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
-    (flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (
-      system:
-      let
-        env = zig2nix.outputs.zig-env.${system} {
-          zig = zig2nix.outputs.packages.${system}.zig-0_15_2;
-        };
-      in
-      with builtins;
-      with env.pkgs.lib;
-      let
-        zmx-package = env.package {
-          src = cleanSource ./.;
-          zigBuildFlags = [ "-Doptimize=ReleaseSafe" ];
-          zigPreferMusl = true;
-        };
-      in
-      {
-        packages = {
-          zmx = zmx-package;
-          default = zmx-package;
-        };
+    {
+      packages = forAllSystems (pkgs: rec {
+        zmosh = pkgs.callPackage ./package.nix { };
+        default = zmosh;
+      });
 
-        apps = {
-          zmx = {
-            type = "app";
-            program = "${zmx-package}/bin/zmx";
-          };
-          default = {
-            type = "app";
-            program = "${zmx-package}/bin/zmx";
-          };
+      overlays.default = final: prev: {
+        zmosh = final.callPackage ./package.nix { };
+      };
 
-          build = env.app [ ] "zig build \"$@\"";
-
-          test = env.app [ ] "zig build test -- \"$@\"";
+      devShells = forAllSystems (pkgs: {
+        default = pkgs.mkShell {
+          packages = [ pkgs.zig_0_17 ];
         };
+      });
 
-        devShells.default = env.mkShell {
-        };
-      }
-    ));
+      formatter = forAllSystems (pkgs: pkgs.nixfmt);
+    };
 }
