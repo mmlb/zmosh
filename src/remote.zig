@@ -342,6 +342,22 @@ fn tickLink(link: *link_mod.Link, now: i64, ended_at: ?i64) !void {
     try link.tick(now);
 }
 
+// macOS doesn't make a loopback datagram readable as soon as sendto returns.
+// So wait up to a second for it, instead of failing with WouldBlock.
+fn recvLoopback(sock: *udp.UdpSocket, buf: []u8) !usize {
+    for (0..1000) |_| {
+        const received = sock.recvFrom(buf) catch |err| switch (err) {
+            error.WouldBlock => {
+                std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+                continue;
+            },
+            else => return err,
+        };
+        return received.len;
+    }
+    return error.WouldBlock;
+}
+
 test "terminal ACK repeats within exit grace after first ACK is lost" {
     const crypto = @import("crypto.zig");
     const transport = @import("transport.zig");
@@ -358,11 +374,11 @@ test "terminal ACK repeats within exit grace after first ACK is lost" {
     link.ack_dirty = true;
     try tickLink(&link, 20 * std.time.ns_per_ms, 0);
     var raw: [1500]u8 = undefined;
-    _ = try sink.recvFrom(&raw); // Drop the first terminal ACK.
+    _ = try recvLoopback(&sink, &raw); // Drop the first terminal ACK.
     try tickLink(&link, 40 * std.time.ns_per_ms, 0);
-    const repeated = try sink.recvFrom(&raw);
+    const repeated_len = try recvLoopback(&sink, &raw);
     var plain: [1500]u8 = undefined;
-    const decoded = try crypto.decodeDatagram(key, .to_server, raw[0..repeated.len], &plain);
+    const decoded = try crypto.decodeDatagram(key, .to_server, raw[0..repeated_len], &plain);
     const packet = try transport.parsePacket(decoded.plaintext);
     try std.testing.expectEqual(transport.Channel.heartbeat, packet.channel);
     try std.testing.expectEqual(@as(u32, 1), packet.ack);
